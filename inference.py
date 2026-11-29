@@ -17,7 +17,9 @@ model = GPT(GPTConfig())
 
 # 2. Load the state dictionary
 model_path = "YOUR MODEL PATH HERE"
-state_dict = torch.load(model_path, map_location=device)
+checkpoint = torch.load(model_path, map_location=device)
+# training checkpoints also hold optimizer/loader state; keep just the weights
+state_dict = checkpoint.get('model', checkpoint)
 
 # 3. Fix the keys (Strip unwanted prefixes)
 torch.nn.modules.utils.consume_prefix_in_state_dict_if_present(state_dict, "_orig_mod.")

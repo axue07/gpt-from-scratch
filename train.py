@@ -8,10 +8,14 @@ import math
 import inspect
 import os
 
-### CHANGES TO RESUME TRAINING:
-# load model and optimizer state dicts
-# change the range of steps (e.g. for steps in range(2000, 4500))
-# change starting shard of dataloader
+### Checkpointing / resuming across Kaggle sessions
+# Each run trains until time_limit_hours, saves out_dir/latest.pt and exits.
+# To continue in a new session, attach the previous run's output as an input and point
+# resume_path at its latest.pt (left empty, out_dir/latest.pt is used if it exists).
+out_dir = "."            # /kaggle/working on Kaggle
+resume_path = ""         # e.g. "/kaggle/input/<previous-run>/latest.pt"
+time_limit_hours = 11.5  # save and stop before Kaggle's 12-hour session limit
+save_every = 250         # also save every N steps in case the session dies early
 
 ### Speed up changes
 # Used torch.float16 (bfloat16 for A-series GPU) instead of float32
@@ -247,19 +251,22 @@ class GPT(nn.Module):
         return optimizer
     
 if __name__ == "__main__":
+  t_start = time.time() # for time_limit_hours
   import numpy as np
 
   def load_tokens(filename):
-    npt = np.load(filename)
-    ptt = torch.tensor(npt, dtype=torch.long)
-    return ptt
+    # keep the on-disk uint16 dtype: 200 MB per shard instead of 800 MB as int64
+    return np.load(filename)
 
   class DataLoaderLite:
-      def __init__(self, B, T, process_rank, num_processes, split):
+      def __init__(self, B, T, process_rank, num_processes, split, device):
           self.B = B
           self.T = T
           self.process_rank = process_rank
           self.num_processes = num_processes
+          self.device = device
+          # pinned (page-locked) memory needs CUDA; plain copies on mps/cpu
+          self.pin = device.startswith('cuda')
           assert split in {'train', 'val'}
 
           # get the shard filenams
@@ -273,31 +280,50 @@ if __name__ == "__main__":
           if master_process:
             print(f"found {len(shards)} shards for split {split}")
 
-          self.current_shard = 0
-          self.tokens = load_tokens(self.shards[self.current_shard])
-          self.current_position = self.B * self.T * self.process_rank
           self.reset()
 
-      def reset(self):
-          # state, init at shard zero
-          self.current_shard = 0
-          self.tokens = load_tokens(self.shards[self.current_shard])
-          self.current_position = self.B * self.T * self.process_rank
+      def reset(self, shard=0, position=0):
+          # position is relative to rank 0, so one saved value works for every rank
+          self.current_shard = shard
+          self.tokens = load_tokens(self.shards[shard])
+          self.current_position = position + self.B * self.T * self.process_rank
 
       def next_batch(self):
           B, T = self.B, self.T
-          buf = self.tokens[self.current_position : self.current_position+B*T+1]
+          chunk = self.tokens[self.current_position : self.current_position+B*T+1]
+          # convert only this batch from uint16 to int64 (cross_entropy needs int64 targets)
+          buf = torch.from_numpy(chunk.astype(np.int64))
+          if self.pin:
+            # copy from page-locked memory so the transfer doesn't stall the CPU
+            buf = buf.pin_memory()
+          buf = buf.to(self.device, non_blocking=self.pin)
           x = buf[:-1].view(B, T) # inputs
           y = buf[1:].view(B, T) # targets
-          # advance position
-          self.current_position += B * T * self.num_processes
-          # if loading next batch is out of bounds reset
-          if self.current_position + (B * T * self.num_processes + 1) > len(self.tokens):
-              self.current_shard = (self.current_shard + 1) % len(self.shards)
-              self.tokens = load_tokens(self.shards[self.current_shard])
-              self.current_position = self.B * self.T * self.process_rank
-
+          self._advance()
           return x, y
+
+      def _advance(self):
+          B, T = self.B, self.T
+          self.current_position += B * T * self.num_processes
+          # move to the next shard once the last rank's next batch would run past the end.
+          # Checking from rank 0's position makes every rank switch on the same step, so
+          # they stay in lockstep and one saved state_dict() resumes all of them.
+          base = self.current_position - B * T * self.process_rank
+          if base + (B * T * self.num_processes + 1) > len(self.tokens):
+              self.reset((self.current_shard + 1) % len(self.shards))
+
+      def skip(self, n):
+          # advance n batches without building them, to resume a checkpoint
+          # saved before the loader had a state_dict()
+          for _ in range(n):
+              self._advance()
+
+      def state_dict(self):
+          return {'shard': self.current_shard,
+                  'position': self.current_position - self.B * self.T * self.process_rank}
+
+      def load_state_dict(self, state):
+          self.reset(state['shard'], state['position'])
 
   # run the training loop
   import torch.distributed as dist
@@ -345,8 +371,8 @@ if __name__ == "__main__":
     print(f"total desired batch size: {total_batch_size}")
     print(f"=> calculated gradient accumulation step: {grad_accum_steps}")
 
-  train_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='train')
-  val_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='val')
+  train_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='train', device=device)
+  val_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='val', device=device)
 
   torch.set_float32_matmul_precision('high')
 
@@ -388,7 +414,34 @@ if __name__ == "__main__":
 
   scaler = GradScaler()
 
-  for step in range(max_steps):
+  # the plain GPT module, without the DDP / torch.compile wrappers
+  base_model = getattr(raw_model, '_orig_mod', raw_model)
+
+  # resume from the last checkpoint if there is one
+  start_step = 0
+  if resume_path:
+    assert os.path.exists(resume_path), f"resume_path not found: {resume_path}"
+  ckpt_path = resume_path or os.path.join(out_dir, "latest.pt")
+  if os.path.exists(ckpt_path):
+    checkpoint = torch.load(ckpt_path, map_location='cpu', weights_only=True)
+    # checkpoints saved from the compiled model carry an "_orig_mod." prefix
+    torch.nn.modules.utils.consume_prefix_in_state_dict_if_present(checkpoint['model'], "_orig_mod.")
+    base_model.load_state_dict(checkpoint['model'])
+    optimizer.load_state_dict(checkpoint['optimizer'])
+    if checkpoint.get('scaler'):
+      scaler.load_state_dict(checkpoint['scaler'])
+    start_step = checkpoint['step'] + 1
+    if 'train_loader' in checkpoint:
+      train_loader.load_state_dict(checkpoint['train_loader'])
+    else:
+      # older checkpoint without loader state: move to where a continuous run would be
+      train_loader.skip(start_step * grad_accum_steps)
+    del checkpoint
+    if master_process:
+      print(f"resumed from {ckpt_path} at step {start_step}")
+
+  last_val_loss = None
+  for step in range(start_step, max_steps):
       t0 = time.time()
       
       # evaluate model
@@ -399,22 +452,21 @@ if __name__ == "__main__":
           val_loss_steps = 20
           for _ in range(val_loss_steps):
             x, y = val_loader.next_batch()
-            x, y = x.to(device), y.to(device)
             with torch.autocast(device_type=device, dtype=torch.float16):
               logits, loss, _ = model(x, y)
             loss = loss / val_loss_steps
             val_loss_accum += loss.detach()
         if ddp:
           dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
+        last_val_loss = val_loss_accum.item()
         if master_process:
-          print(f"validation loss: {val_loss_accum.item():.4f}")
+          print(f"validation loss: {last_val_loss:.4f}")
 
       model.train()
       optimizer.zero_grad(set_to_none=True)
       loss_accum = 0.0
       for micro_step in range(grad_accum_steps):
         x, y = train_loader.next_batch()
-        x, y = x.to(device), y.to(device)
         with torch.autocast(device_type=device, dtype=torch.float16): #change to bfloat16 if gpu allows
           logits, loss, _ = model(x, y)
 
@@ -454,15 +506,36 @@ if __name__ == "__main__":
       if master_process:
         print(f"step: {step:4d} | loss: {loss_accum.item():.5f} | lr = {lr:.4e} | norm: {norm:.4f} | dt: {(dt*1000):.2f}ms | tok/sec:{tokens_per_sec:.2f}")
 
-      if master_process and (step % 1000 == 0 and step > 0 or step == max_steps - 1):
+      if master_process and step == start_step and device.startswith('cuda'):
+        print(f"peak GPU memory: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+
+      # stop before the session time limit; rank 0 decides so every rank stops on the same step
+      out_of_time = torch.tensor(int(time.time() - t_start > time_limit_hours * 3600), device=device)
+      if ddp:
+        dist.broadcast(out_of_time, src=0)
+      out_of_time = bool(out_of_time.item())
+
+      last_step = step == max_steps - 1
+      if master_process and (step % save_every == 0 and step > start_step or last_step or out_of_time):
         checkpoint = {
-            'model': raw_model.state_dict(),
+            'model': base_model.state_dict(),
             'optimizer': optimizer.state_dict(),
+            'scaler': scaler.state_dict(),
+            'train_loader': train_loader.state_dict(),
             'step': step,
-            'val_loss': val_loss_accum.item()
+            'val_loss': last_val_loss,
         }
-        torch.save(checkpoint, f"gpt2-checkpoint-{step}.pt")
-        print(f"Saved checkpoint at step {step}")
+        # write to a temp file first so a session killed mid-save can't corrupt latest.pt
+        os.makedirs(out_dir, exist_ok=True)
+        tmp_path = os.path.join(out_dir, "latest.pt.tmp")
+        torch.save(checkpoint, tmp_path)
+        os.replace(tmp_path, os.path.join(out_dir, "latest.pt"))
+        print(f"saved checkpoint at step {step}")
+
+      if out_of_time:
+        if master_process:
+          print(f"time limit reached after step {step}; the next session resumes at step {step + 1}")
+        break
 
   if ddp:
     destroy_process_group()
